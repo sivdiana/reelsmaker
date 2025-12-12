@@ -3,6 +3,9 @@ import numpy as np
 import pandas as pd
 import mediapipe as mp
 import config
+import logging 
+
+NUM_LANDMARKS = 33
 
 def get_coords(path_to_input_video: str, all_ranges: list) -> pd.DataFrame:
     """
@@ -16,10 +19,12 @@ def get_coords(path_to_input_video: str, all_ranges: list) -> pd.DataFrame:
         pd.DataFrame: Таблица координат: frame, landmark_index, x, y, z, visibility.
     """
     cap = cv2.VideoCapture(path_to_input_video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {path_to_input_video}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+
     landmarks_data = []
-    valid_frames = set()
-    for start, end in all_ranges:
-        valid_frames.update(range(start, end + 1))
 
     BaseOptions = mp.tasks.BaseOptions
     PoseLandmarker = mp.tasks.vision.PoseLandmarker
@@ -37,28 +42,43 @@ def get_coords(path_to_input_video: str, all_ranges: list) -> pd.DataFrame:
     )
 
     with PoseLandmarker.create_from_options(options) as landmarker:
-        frame_idx = 0
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                break
-            if frame_idx in valid_frames:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                mp_frame = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-                timestamp = int(cap.get(cv2.CAP_PROP_POS_MSEC))
-                result = landmarker.detect_for_video(mp_frame, timestamp_ms=timestamp)
-                if result.pose_landmarks:
-                    for idx, landmark in enumerate(result.pose_landmarks[0]):
+        prev_frame = None
+        processed_idx = 0 
+        for start, end in all_ranges:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start))
+            for frame_idx in range(start, end + 1):
+                ret, frame = cap.read()
+                if not ret:
+                    logging.warning(f"Не удалось прочитать кадр {frame_idx}")
+                    for idx in range(NUM_LANDMARKS):
                         landmarks_data.append({
                             'frame': frame_idx,
                             'landmark_index': idx,
-                            'x': landmark.x,
-                            'y': landmark.y,
-                            'z': landmark.z,
-                            'visibility': landmark.visibility
+                            'x': np.nan, 'y': np.nan, 'z': np.nan, 'visibility': np.nan
+                        })
+                    prev_frame = frame_idx
+                    processed_idx += 1
+                    continue
+            
+
+                timestamp = int((processed_idx / fps) * 1000)
+
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_frame = mp.Image(mp.ImageFormat.SRGB, frame_rgb)
+                result = landmarker.detect_for_video(mp_frame, timestamp)
+                if result.pose_landmarks:
+                    pose = result.pose_landmarks[0]
+                    for idx, lm in enumerate(pose):
+                        landmarks_data.append({
+                            'frame': frame_idx,
+                            'landmark_index': idx,
+                            'x': lm.x,
+                            'y': lm.y,
+                            'z': lm.z,
+                            'visibility': lm.visibility
                         })
                 else:
-                    for idx in range(33):
+                    for idx in range(NUM_LANDMARKS):
                         landmarks_data.append({
                             'frame': frame_idx,
                             'landmark_index': idx,
@@ -66,8 +86,10 @@ def get_coords(path_to_input_video: str, all_ranges: list) -> pd.DataFrame:
                             'y': np.nan,
                             'z': np.nan,
                             'visibility': np.nan
-                        })
-            frame_idx += 1
-
+                            })
+                prev_frame = frame_idx
+                processed_idx += 1
     cap.release()
+    logging.info(f"Извлечены координаты для {len(landmarks_data)} точек из видео {path_to_input_video}")
     return pd.DataFrame(landmarks_data)
+
